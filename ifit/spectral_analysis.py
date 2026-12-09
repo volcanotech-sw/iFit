@@ -10,6 +10,13 @@ from ifit.make_ils import make_ils
 
 logger = logging.getLogger(__name__)
 
+# The shift parameters are added to a ~300 nm wavelength grid. A finite
+# difference step relative to a shift value near zero is below the float
+# spacing of that grid, so the model does not change, the Jacobian column is
+# zero, the parameter stops moving and the covariance becomes infinite. The
+# step for shift parameters is therefore never scaled by less than this value.
+SHIFT_STEP_FLOOR = 1e-3
+
 
 # =============================================================================
 # =============================================================================
@@ -426,10 +433,14 @@ class Analyser():
 
         # Fit the spectrum
         try:
-            popt, pcov = curve_fit(self.fwd_model, grid, spec, self.p0)
+            popt, pcov = curve_fit(self.fwd_model, grid, spec, self.p0,
+                                   jac=self.fd_jacobian)
 
             # Calculate the parameter error
             perr = np.sqrt(np.diag(pcov))
+            if not np.all(np.isfinite(perr)):
+                logger.warning('Fit covariance could not be estimated, '
+                               'parameter errors are not finite')
 
             # Set the success flag
             nerr = 1
@@ -453,6 +464,40 @@ class Analyser():
             self.p0 = self.params.fittedvalueslist()
 
         return fit_result
+
+    def fd_jacobian(self, x, *p0):
+        """Forward difference Jacobian of the forward model.
+
+        Uses the same step as the scipy default (sqrt(eps) * |p|, or sqrt(eps)
+        if p is zero), except that shift parameters use a step of at least
+        sqrt(eps) * SHIFT_STEP_FLOOR. See SHIFT_STEP_FLOOR for why.
+        """
+        # Names of the fitted parameters, in the order fwd_model reads p0
+        names = [par.name for par in self.params.values() if par.vary]
+        if len(names) != len(p0):
+            raise ValueError(f'Expected {len(names)} fitted parameters, '
+                             f'got {len(p0)}')
+
+        p0 = np.array(p0, dtype=float)
+        relative_step = np.sqrt(np.finfo(float).eps)
+        f0 = self.fwd_model(x, *p0)
+        jac = np.empty((len(f0), len(p0)))
+
+        for i, name in enumerate(names):
+            scale = abs(p0[i])
+            if 'shift' in name:
+                scale = max(scale, SHIFT_STEP_FLOOR)
+            step = relative_step * scale
+            if step == 0:
+                step = relative_step
+
+            p_step = p0.copy()
+            p_step[i] = p0[i] + step
+
+            # Divide by the step actually taken after rounding
+            jac[:, i] = (self.fwd_model(x, *p_step) - f0) / (p_step[i] - p0[i])
+
+        return jac
 
 # =============================================================================
 #   Forward Model
